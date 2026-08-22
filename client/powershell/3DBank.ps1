@@ -1,7 +1,6 @@
 # 3D Model Bank - Local Router
-#
-# First milestone: safely route local 3D files between watched folders.
-# Cloud upload/download will be added in a later milestone.
+# Watches the local 3D Model Bank folders and safely routes model files.
+# Cloud upload/download is intentionally not implemented here yet.
 
 [CmdletBinding()]
 param(
@@ -12,7 +11,6 @@ $ErrorActionPreference = 'Stop'
 
 $Root = Join-Path $env:USERPROFILE '3D Model Bank'
 $ToCloud = Join-Path $Root 'To Cloud'
-$KeepLocal = Join-Path $Root 'Keep Local'
 $FromCloud = Join-Path $Root 'From Cloud'
 $Errors = Join-Path $Root 'Errors'
 $LogFile = Join-Path $Root 'router.log'
@@ -23,7 +21,7 @@ $ModelExtensions = @(
 )
 
 function Initialize-Folders {
-    foreach ($Folder in @($Root, $ToCloud, $KeepLocal, $FromCloud, $Errors)) {
+    foreach ($Folder in @($Root, $ToCloud, $FromCloud, $Errors)) {
         if (-not (Test-Path -LiteralPath $Folder)) {
             New-Item -ItemType Directory -Path $Folder -Force | Out-Null
         }
@@ -35,6 +33,11 @@ function Write-Log {
     $Line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') | $Message"
     Add-Content -LiteralPath $LogFile -Value $Line
     Write-Host $Line
+}
+
+function Test-ModelFile {
+    param([System.IO.FileInfo]$File)
+    return $ModelExtensions -contains $File.Extension.ToLowerInvariant()
 }
 
 function Get-SafeDestination {
@@ -60,32 +63,52 @@ function Get-SafeDestination {
     return $Candidate
 }
 
-function Process-Folder {
-    param(
-        [string]$SourceFolder,
-        [string]$DestinationFolder,
-        [string]$ActionName
-    )
+function Wait-ForFileReady {
+    param([string]$Path)
 
-    Get-ChildItem -LiteralPath $SourceFolder -File | ForEach-Object {
-        $File = $_
-
-        if ($ModelExtensions -notcontains $File.Extension.ToLowerInvariant()) {
-            Write-Log "Skipped unknown file type: $($File.Name)"
-            return
-        }
-
+    for ($Attempt = 1; $Attempt -le 20; $Attempt++) {
         try {
-            # Give newly-created/downloaded files a moment to finish writing.
-            Start-Sleep -Milliseconds 500
-
-            $Destination = Get-SafeDestination -DestinationFolder $DestinationFolder -FileName $File.Name
-            Move-Item -LiteralPath $File.FullName -Destination $Destination
-            Write-Log "$ActionName: $($File.Name) -> $Destination"
+            $Stream = [System.IO.File]::Open($Path, 'Open', 'Read', 'Read')
+            $Stream.Dispose()
+            return $true
         }
         catch {
-            Write-Log "ERROR processing $($File.Name): $($_.Exception.Message)"
+            Start-Sleep -Milliseconds 500
         }
+    }
+
+    return $false
+}
+
+function Inspect-Model {
+    param([System.IO.FileInfo]$File)
+
+    [PSCustomObject]@{
+        Name = $File.Name
+        Type = $File.Extension.TrimStart('.').ToUpperInvariant()
+        SizeMB = [Math]::Round($File.Length / 1MB, 2)
+        Path = $File.FullName
+    }
+}
+
+function Process-CloudQueue {
+    $Files = Get-ChildItem -LiteralPath $ToCloud -File -ErrorAction SilentlyContinue
+
+    foreach ($File in $Files) {
+        if (-not (Test-ModelFile $File)) {
+            Write-Log "Ignored unsupported file: $($File.Name)"
+            continue
+        }
+
+        if (-not (Wait-ForFileReady -Path $File.FullName)) {
+            Write-Log "ERROR: File was not ready after waiting: $($File.Name)"
+            continue
+        }
+
+        $Info = Inspect-Model $File
+        Write-Log "Detected model: $($Info.Name) | Type=$($Info.Type) | Size=$($Info.SizeMB) MB"
+        Write-Log "Status: READY FOR CLOUD"
+        Write-Log "No local file was deleted or moved."
     }
 }
 
@@ -93,38 +116,61 @@ Initialize-Folders
 Write-Log '3D Model Bank router started.'
 
 if ($Once) {
-    Process-Folder -SourceFolder $ToCloud -DestinationFolder $ToCloud -ActionName 'Cloud queue ready'
-    Process-Folder -SourceFolder $KeepLocal -DestinationFolder $KeepLocal -ActionName 'Local file ready'
+    Process-CloudQueue
     Write-Log 'One-shot scan complete.'
     exit 0
 }
 
-Write-Host ""
-Write-Host '3D Model Bank - Local Router' -ForegroundColor Cyan
-Write-Host "Watching: $ToCloud"
-Write-Host "Watching: $KeepLocal"
+Write-Host ''
+Write-Host '========================================' -ForegroundColor Cyan
+Write-Host '        3D MODEL BANK ROUTER' -ForegroundColor Cyan
+Write-Host '========================================' -ForegroundColor Cyan
+Write-Host "To Cloud:   $ToCloud"
+Write-Host "From Cloud: $FromCloud"
+Write-Host "Errors:     $Errors"
+Write-Host 'Watching for new 3D model files...'
 Write-Host 'Press Ctrl+C to stop.'
-Write-Host ""
+Write-Host ''
+
+# Process anything already waiting when the router starts.
+Process-CloudQueue
 
 $Watcher = New-Object System.IO.FileSystemWatcher
 $Watcher.Path = $ToCloud
 $Watcher.Filter = '*.*'
 $Watcher.IncludeSubdirectories = $false
+$Watcher.NotifyFilter = [IO.NotifyFilters]'FileName, LastWrite, Size'
 $Watcher.EnableRaisingEvents = $true
 
 $Action = {
-    Start-Sleep -Milliseconds 1000
     $Path = $Event.SourceEventArgs.FullPath
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $Name = [IO.Path]::GetFileName($Path)
 
-    $Extension = [IO.Path]::GetExtension($Path).ToLowerInvariant()
-    if ($ModelExtensions -notcontains $Extension) {
-        Write-Log "Ignored unsupported file: $([IO.Path]::GetFileName($Path))"
+    Start-Sleep -Milliseconds 1000
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         return
     }
 
-    Write-Log "Cloud upload queue detected: $([IO.Path]::GetFileName($Path))"
-    # TODO: Upload to Supabase, verify upload, then optionally remove local copy.
+    $File = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    if ($null -eq $File) {
+        return
+    }
+
+    if (-not (Test-ModelFile $File)) {
+        Write-Log "Ignored unsupported file: $Name"
+        return
+    }
+
+    if (-not (Wait-ForFileReady -Path $Path)) {
+        Write-Log "ERROR: File was not ready after waiting: $Name"
+        return
+    }
+
+    $Info = Inspect-Model $File
+    Write-Log "Detected model: $($Info.Name) | Type=$($Info.Type) | Size=$($Info.SizeMB) MB"
+    Write-Log "Status: READY FOR CLOUD"
+    Write-Log "No local file was deleted or moved."
 }
 
 $EventSubscription = Register-ObjectEvent -InputObject $Watcher -EventName Created -Action $Action
